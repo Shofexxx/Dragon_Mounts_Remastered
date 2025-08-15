@@ -1,5 +1,7 @@
 package dmr.DragonMounts.common.events;
 
+import static dmr.DragonMounts.util.PlayerStateUtils.getHandler;
+
 import dmr.DragonMounts.DMR;
 import dmr.DragonMounts.common.handlers.DragonWhistleHandler;
 import dmr.DragonMounts.common.handlers.DragonWhistleHandler.DragonInstance;
@@ -12,6 +14,7 @@ import dmr.DragonMounts.registry.ModItems;
 import dmr.DragonMounts.server.entity.TameableDragonEntity;
 import dmr.DragonMounts.server.worlddata.DragonWorldDataManager;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import net.minecraft.ChatFormatting;
 import net.minecraft.nbt.CompoundTag;
@@ -51,69 +54,84 @@ public class DragonWhistleEvent {
 
     @SubscribeEvent
     public static void onEntityJoinWorld(EntityJoinLevelEvent event) {
-        if (!event.getLevel().isClientSide) {
-            if (event.getEntity() instanceof TameableDragonEntity dragon) {
-                if (dragon.getOwner() != null && dragon.getOwner() instanceof Player player) {
-                    var cap = player.getData(ModCapabilities.PLAYER_CAPABILITY);
-                    var index = DragonWhistleHandler.getDragonSummonIndex(player, dragon.getDragonUUID());
+        if (event.getLevel().isClientSide) {
+            return;
+        }
 
-                    if (cap.lastSummons != null && !cap.lastSummons.isEmpty()) {
-                        if (cap.lastSummons.containsKey(index)
-                                && !cap.lastSummons.get(index).equals(dragon.getUUID())) {
-                            DMR.LOGGER.debug(
-                                    "Preventing loading of dragon in {}, last entity id mismatch. Expected: {}, got: {}",
-                                    event.getLevel().dimension().location(),
-                                    cap.lastSummons.get(index),
-                                    dragon.getDragonUUID());
-                            event.setCanceled(true);
-                            return;
-                        }
+        // === DRAGON ===
+        if (event.getEntity() instanceof TameableDragonEntity dragon) {
+            if (dragon.getOwner() instanceof Player player) {
+                var cap = getHandler(player);
+                var index = DragonWhistleHandler.getDragonSummonIndex(player, dragon.getDragonUUID());
+
+                if (!cap.lastSummons.isEmpty()) {
+                    UUID expected = cap.lastSummons.get(index);
+                    if (expected != null && !expected.equals(dragon.getUUID())) {
+                        DMR.LOGGER.debug(
+                                "Preventing loading of dragon in {}, last entity id mismatch. Expected: {}, got: {}",
+                                event.getLevel().dimension().location(),
+                                expected,
+                                dragon.getUUID());
+                        event.setCanceled(true);
+                        return;
                     }
                 }
             }
+        }
 
-            // Check if player is online and has a dragon instance
-            if (event.getEntity() instanceof Player player) {
-                var state = player.getData(ModCapabilities.PLAYER_CAPABILITY);
+        // === PLAYER ===
+        if (event.getEntity() instanceof Player player) {
+            var state = getHandler(player);
 
-                if (!state.dragonInstances.isEmpty()) {
-                    for (Map.Entry<Integer, DragonInstance> ent : state.dragonInstances.entrySet()) {
-                        var index = ent.getKey();
-                        var id = ent.getValue().getUUID();
+            if (!state.dragonInstances.isEmpty()) {
+                for (Map.Entry<Integer, DragonInstance> ent : state.dragonInstances.entrySet()) {
+                    int index = ent.getKey();
+                    UUID id = ent.getValue().getUUID();
 
-                        if (player instanceof ServerPlayer spPlayer) {
-                            var nbtData = state.dragonNBTs.get(index);
-                            // Send the player their dragon data
-                            PacketDistributor.sendToPlayer(spPlayer, new DragonNBTSync(index, nbtData));
-                        }
+                    if (player instanceof ServerPlayer spPlayer) {
+                        CompoundTag nbtData = state.dragonNBTs.get(index);
+                        if (nbtData == null) {
+                            PacketDistributor.sendToPlayer(spPlayer, new DragonNBTSync(index, new CompoundTag()));
+                        } else {
+                            CompoundTag toSend = nbtData.copy();
+                            toSend.putUUID("OwnerUUID", spPlayer.getUUID());
 
-                        var dragonWasKilled = DragonWorldDataManager.isDragonDead(event.getLevel(), id);
-
-                        if (dragonWasKilled) {
-                            var dragonRespawnDelay = DragonWorldDataManager.getDeathDelay(event.getLevel(), id);
-                            var message = DragonWorldDataManager.getDeathMessage(event.getLevel(), id);
-                            var mes = Component.Serializer.fromJsonLenient(
-                                    message, event.getLevel().registryAccess());
-
-                            if (mes != null) {
-                                player.displayClientMessage(mes, false);
-                            }
-
-                            if (ServerConfig.ALLOW_RESPAWN) {
-                                state.respawnDelays.put(index, dragonRespawnDelay);
-                            } else {
-                                state.dragonNBTs.remove(index);
-                                state.respawnDelays.remove(index);
-                                state.dragonInstances.remove(index);
-
-                                if (player instanceof ServerPlayer spPlayer) {
-                                    PacketDistributor.sendToPlayer(
-                                            spPlayer, new DragonNBTSync(index, new CompoundTag()));
+                            if (!toSend.contains("DragonUUID") && toSend.contains("dragonUUID")) {
+                                try {
+                                    toSend.putUUID("DragonUUID", UUID.fromString(toSend.getString("dragonUUID")));
+                                } catch (Exception ignored) {
                                 }
                             }
 
-                            DragonWorldDataManager.clearDragonData(event.getLevel(), id);
+                            PacketDistributor.sendToPlayer(spPlayer, new DragonNBTSync(index, toSend));
                         }
+                    }
+
+                    boolean dragonWasKilled = DragonWorldDataManager.isDragonDead(event.getLevel(), id);
+
+                    if (dragonWasKilled) {
+                        int dragonRespawnDelay = DragonWorldDataManager.getDeathDelay(event.getLevel(), id);
+                        String message = DragonWorldDataManager.getDeathMessage(event.getLevel(), id);
+                        Component mes = Component.Serializer.fromJsonLenient(
+                                message, event.getLevel().registryAccess());
+
+                        if (mes != null) {
+                            player.displayClientMessage(mes, false);
+                        }
+
+                        if (ServerConfig.ALLOW_RESPAWN) {
+                            state.respawnDelays.put(index, dragonRespawnDelay);
+                        } else {
+                            state.dragonNBTs.remove(index);
+                            state.respawnDelays.remove(index);
+                            state.dragonInstances.remove(index);
+
+                            if (player instanceof ServerPlayer spPlayer) {
+                                PacketDistributor.sendToPlayer(spPlayer, new DragonNBTSync(index, new CompoundTag()));
+                            }
+                        }
+
+                        DragonWorldDataManager.clearDragonData(event.getLevel(), id);
                     }
                 }
             }
@@ -122,21 +140,34 @@ public class DragonWhistleEvent {
 
     @SubscribeEvent
     public static void onLivingUpdate(EntityTickEvent.Post event) {
-        if (!event.getEntity().level.isClientSide) {
-            if (event.getEntity() instanceof Player player) {
-                var state = player.getData(ModCapabilities.PLAYER_CAPABILITY);
-                for (Map.Entry<Integer, DragonInstance> ent : state.dragonInstances.entrySet()) {
-                    var index = ent.getKey();
-                    var id = ent.getValue().getUUID();
+        if (event.getEntity().level.isClientSide) return;
 
-                    if (state.respawnDelays.containsKey(index) && state.respawnDelays.get(index) > 0) {
-                        state.respawnDelays.put(index, state.respawnDelays.get(index) - 1);
-                        PacketDistributor.sendToPlayer(
-                                (ServerPlayer) player,
-                                new DragonRespawnDelayPacket(index, state.respawnDelays.get(index)));
-                        if (state.respawnDelays.get(index) == 0) {
-                            DragonWorldDataManager.clearDragonData(player.level, id);
-                        }
+        if (event.getEntity() instanceof Player player) {
+            var state = player.getData(ModCapabilities.PLAYER_CAPABILITY);
+            state.bindIfNeeded(player);
+
+            if (state.getPlayerInstance() != player) state.setPlayerInstance(player);
+            if (!player.getUUID().equals(state.getOwnerUuid())) {
+                DMR.LOGGER.error(
+                        " TICK owner mismatch: capOwner={} player={}",
+                        state.getOwnerUuid(),
+                        player.getUUID(),
+                        new RuntimeException("owner-mismatch"));
+                return;
+            }
+
+            for (Map.Entry<Integer, DragonInstance> ent : state.dragonInstances.entrySet()) {
+                var index = ent.getKey();
+                if (state.respawnDelays.containsKey(index) && state.respawnDelays.get(index) > 0) {
+                    int next = state.respawnDelays.get(index) - 1;
+                    state.respawnDelays.put(index, next);
+                    PacketDistributor.sendToPlayer((ServerPlayer) player, new DragonRespawnDelayPacket(index, next));
+                    if (next == 0) {
+                        DragonWorldDataManager.clearDragonData(
+                                player.level, ent.getValue().getUUID());
+                    }
+                    if ((next % 20) == 0) {
+                        DMR.LOGGER.trace(" RESP-TICK idx={} left={}", index, next);
                     }
                 }
             }

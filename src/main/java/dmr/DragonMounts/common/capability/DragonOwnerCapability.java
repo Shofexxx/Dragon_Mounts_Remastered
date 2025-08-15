@@ -3,7 +3,6 @@ package dmr.DragonMounts.common.capability;
 import dmr.DragonMounts.common.handlers.DragonWhistleHandler.DragonInstance;
 import dmr.DragonMounts.network.packets.DragonNBTSync;
 import dmr.DragonMounts.server.entity.TameableDragonEntity;
-import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,6 +25,9 @@ public class DragonOwnerCapability implements INBTSerializable<CompoundTag> {
     @Setter
     @Getter
     private Player playerInstance;
+
+    @Getter
+    UUID ownerUuid;
 
     public Long lastCall;
 
@@ -128,33 +130,38 @@ public class DragonOwnerCapability implements INBTSerializable<CompoundTag> {
     public CompoundTag serializeNBT(Provider provider) {
         CompoundTag tag = new CompoundTag();
 
-        tag.putBoolean("shouldDismount", shouldDismount);
-        tag.putInt("dragonsHatched", dragonsHatched);
-
-        tag.putBoolean("cameraFlight", cameraFlight);
-        tag.putBoolean("alternateDismount", alternateDismount);
+        UUID owner = ownerUuid != null ? ownerUuid : (playerInstance != null ? playerInstance.getUUID() : null);
+        if (owner != null) tag.putUUID("owner", owner);
 
         for (DyeColor color : DyeColor.values()) {
-            if (lastSummons.containsKey(color.getId())) {
-                tag.putUUID("last_summon_" + color.getId(), lastSummons.get(color.getId()));
-            }
+            int idx = color.getId();
+            if (dragonNBTs.containsKey(idx)) {
+                CompoundTag n = dragonNBTs.get(idx).copy();
 
-            if (respawnDelays.containsKey(color.getId())) {
-                tag.putInt("respawnDelay_" + color.getId(), respawnDelays.get(color.getId()));
-            }
+                if (ownerUuid != null) {
+                    tag.putUUID("ownerUuid", ownerUuid);
+                } else if (playerInstance != null) {
+                    tag.putUUID("ownerUuid", playerInstance.getUUID());
+                }
 
-            if (dragonNBTs.containsKey(color.getId())) {
-                tag.put("dragonNBT_" + color.getId(), dragonNBTs.get(color.getId()));
+                if (!n.contains("DragonUUID")) {
+                    if (n.contains("dragonUUID")) {
+                        try {
+                            n.putUUID("DragonUUID", UUID.fromString(n.getString("dragonUUID")));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+
+                tag.put("dragonNBT_" + idx, n);
             }
         }
 
-        // Save dragon instances
         CompoundTag instancesTag = new CompoundTag();
-        for (Entry<Integer, DragonInstance> entry : dragonInstances.entrySet().stream()
-                .filter(e -> e.getKey() != null && e.getValue() != null)
-                .toList()) {
-            DragonInstance instance = entry.getValue();
-            instancesTag.put(entry.getKey().toString(), instance.writeNBT());
+        for (var e : dragonInstances.entrySet()) {
+            CompoundTag it = e.getValue().writeNBT();
+            if (owner != null && !it.contains("OwnerUUID")) it.putUUID("OwnerUUID", owner);
+            instancesTag.put(e.getKey().toString(), it);
         }
         tag.put("dragonInstances", instancesTag);
 
@@ -163,57 +170,59 @@ public class DragonOwnerCapability implements INBTSerializable<CompoundTag> {
 
     @Override
     public void deserializeNBT(Provider provider, CompoundTag base) {
-        if (base.contains("shouldDismount")) {
-            shouldDismount = base.getBoolean("shouldDismount");
-        }
+        UUID expected = ownerUuid != null ? ownerUuid : (playerInstance != null ? playerInstance.getUUID() : null);
+        UUID payload = base.contains("owner") ? base.getUUID("owner") : null;
 
-        dragonsHatched = base.getInt("dragonsHatched");
+        if (expected != null && payload != null && !expected.equals(payload)) {
+            return;
+        }
 
         respawnDelays.clear();
         dragonNBTs.clear();
         dragonInstances.clear();
 
-        if (base.contains("cameraFlight")) {
-            cameraFlight = base.getBoolean("cameraFlight");
-        }
-
-        if (base.contains("alternateDismount")) {
-            alternateDismount = base.getBoolean("alternateDismount");
-        }
-
         for (DyeColor color : DyeColor.values()) {
-            if (base.contains("last_summon_" + color.getId())) {
-                lastSummons.put(color.getId(), base.getUUID("last_summon_" + color.getId()));
-            }
+            int idx = color.getId();
+            String k = "dragonNBT_" + idx;
+            if (base.contains(k)) {
+                CompoundTag nbt = base.getCompound(k).copy();
 
-            if (base.contains("respawnDelay_" + color.getId())) {
-                respawnDelays.put(color.getId(), base.getInt("respawnDelay_" + color.getId()));
-            }
+                if (expected != null && !nbt.contains("OwnerUUID")) {
+                    nbt.putUUID("OwnerUUID", expected);
+                }
 
-            if (base.contains("dragonNBT_" + color.getId())) {
-                dragonNBTs.put(color.getId(), base.getCompound("dragonNBT_" + color.getId()));
-            }
+                if (expected != null && nbt.contains("OwnerUUID")) {
+                    UUID inOwner = nbt.getUUID("OwnerUUID");
+                    if (!expected.equals(inOwner)) {
+                        continue;
+                    }
+                }
 
-            // Legacy support for dragonUUID, remove in future versions
-            if (base.contains("dragonUUID_" + color.getId())) {
-                var id = base.getUUID("dragonUUID_" + color.getId());
-                var instance = new DragonInstance(
-                        getPlayerInstance() != null
-                                ? getPlayerInstance().level.dimension().toString()
-                                : "minecraft:overworld",
-                        UUID.randomUUID(),
-                        id);
-                dragonInstances.put(color.getId(), instance);
+                dragonNBTs.put(idx, nbt);
             }
         }
 
-        // Load dragon instances
         var instances = base.getCompound("dragonInstances");
         for (String jsKey : instances.getAllKeys()) {
-            var key = Integer.parseInt(jsKey);
+            int key = Integer.parseInt(jsKey);
+            CompoundTag it = instances.getCompound(jsKey);
+            if (expected != null && it.contains("OwnerUUID")) {
+                UUID inOwner = it.getUUID("OwnerUUID");
+                if (!expected.equals(inOwner)) {
+                    System.out.println(
+                            "[DragonOwnerCap][WARN] DESER SKIP instance idx=" + key + " foreign owner=" + inOwner);
+                    continue;
+                }
+            }
             var instance = new DragonInstance();
-            instance.readNBT(instances.getCompound(jsKey));
+            instance.readNBT(it);
             dragonInstances.put(key, instance);
         }
+    }
+
+    public void bindIfNeeded(Player player) {
+        if (player == null) return;
+        if (playerInstance != player) this.playerInstance = player;
+        if (ownerUuid == null) ownerUuid = player.getUUID();
     }
 }
